@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neon Dodge — built from one prompt</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #050510;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(ellipse at 50% 120%, #1a0b2e 0%, #050510 60%);
+  }
+  canvas {
+    display: block;
+    width: min(100vw, 177.78vh);
+    height: min(100vh, 56.25vw);
+    box-shadow: 0 0 60px rgba(190, 40, 255, 0.25), 0 0 120px rgba(0, 229, 255, 0.12);
+    border-radius: 6px;
+    cursor: crosshair;
+  }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 10px;
+    text-align: center; color: #8f8fb0; font-size: 13px;
+    letter-spacing: 0.08em; pointer-events: none;
+  }
+  #hint b { color: #e8e8ff; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<div id="hint">Move with <b>← →</b> / <b>mouse</b> / <b>touch</b> &nbsp;·&nbsp; dodge meteors, grab stars &nbsp;·&nbsp; <b>R</b> restarts</div>
+<script>
+"use strict";
+/*
+ * NEON DODGE — a tiny browser game built from one prompt:
+ * "Build a tiny browser game: a neon space dodger. Steer a glowing ship
+ *  with arrow keys or mouse, dodge falling meteors, collect stars for
+ *  points, 3 lives, speed rises as you survive, game-over screen with
+ *  restart. One HTML file, canvas, no dependencies."
+ */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+const DEMO = new URLSearchParams(location.search).has("demo");
+
+// ---------- helpers ----------
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function circleHit(ax, ay, ar, bx, by, br) {
+  const dx = ax - bx, dy = ay - by, r = ar + br;
+  return dx * dx + dy * dy < r * r;
+}
+
+// ---------- state ----------
+const ship = { x: W / 2, y: H - 70, r: 16, vx: 0, targetX: W / 2, invuln: 0 };
+let meteors = [], stars = [], sparks = [], bgStars = [];
+let score = 0, lives = 3, level = 1, elapsed = 0, best = 0;
+let mode = "title";           // title | play | over
+let spawnT = 0, starT = 0, shake = 0, flash = 0;
+let keys = {};
+let titleT = 0, overT = 0;
+
+for (let i = 0; i < 90; i++) {
+  bgStars.push({ x: rand(0, W), y: rand(0, H), s: rand(0.5, 2.2), tw: rand(0, Math.PI * 2) });
+}
+
+function resetGame() {
+  meteors = []; stars = []; sparks = [];
+  score = 0; lives = 3; level = 1; elapsed = 0;
+  ship.x = W / 2; ship.targetX = W / 2; ship.invuln = 90;
+  spawnT = 0; starT = 0; shake = 0; flash = 0;
+  mode = "play";
+}
+
+function spawnMeteor() {
+  const r = rand(14, 34);
+  meteors.push({
+    x: rand(r, W - r), y: -r - 10, r,
+    vy: rand(140, 210) + level * 26,
+    vx: rand(-40, 40),
+    rot: rand(0, Math.PI * 2), vr: rand(-1.5, 1.5),
+    points: 5 + Math.floor(rand(0, 3)) * 2,
+  });
+}
+
+function spawnStar() {
+  const r = 11;
+  stars.push({ x: rand(r + 10, W - r - 10), y: -r - 10, r, vy: 130 + level * 12, ph: rand(0, Math.PI * 2) });
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), sp = rand(40, 260);
+    sparks.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rand(0.3, 0.8), max: 0.8, color, s: rand(1.5, 3.5) });
+  }
+}
+
+// ---------- input ----------
+addEventListener("keydown", (e) => {
+  keys[e.key] = true;
+  if ((e.key === "r" || e.key === "R") && mode === "over") resetGame();
+  if ((e.key === " " || e.key === "Enter") && mode !== "play") resetGame();
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") e.preventDefault();
+});
+addEventListener("keyup", (e) => { keys[e.key] = false; });
+function pointerX(clientX) {
+  const rect = canvas.getBoundingClientRect();
+  return (clientX - rect.left) * (W / rect.width);
+}
+canvas.addEventListener("pointermove", (e) => { ship.targetX = pointerX(e.clientX); });
+canvas.addEventListener("pointerdown", (e) => {
+  ship.targetX = pointerX(e.clientX);
+  if (mode !== "play") resetGame();
+});
+
+// ---------- autopilot (demo mode, for the video) ----------
+function autopilot(dt) {
+  // Steer toward the nearest star, away from the nearest threatening meteor.
+  let tx = ship.x;
+  let danger = null, dangerScore = 1e9;
+  for (const m of meteors) {
+    if (m.y > ship.y - 260 && m.y < ship.y + 40) {
+      const s = Math.abs(m.x - ship.x) + (ship.y - m.y) * 0.4;
+      if (s < dangerScore) { dangerScore = s; danger = m; }
+    }
+  }
+  let want = null, wantD = 1e9;
+  for (const s of stars) {
+    if (s.y < ship.y) {
+      const d = Math.abs(s.x - ship.x) + (ship.y - s.y) * 0.3;
+      if (d < wantD) { wantD = d; want = s; }
+    }
+  }
+  if (danger && Math.abs(danger.x - ship.x) < danger.r + 46) {
+    tx = ship.x + (ship.x < danger.x ? -140 : 140);
+  } else if (want) {
+    tx = want.x;
+  }
+  ship.targetX = clamp(tx, 30, W - 30);
+  if (mode === "title" && titleT > 1) resetGame();
+  if (mode === "over" && overT > 1.2) resetGame();
+}
+
+// ---------- update ----------
+function update(dt) {
+  for (const s of bgStars) s.tw += dt * 2;
+  if (mode === "title") { titleT += dt; if (DEMO) autopilot(dt); return; }
+  if (mode === "over") { overT += dt; if (DEMO) autopilot(dt); updateSparks(dt); return; }
+
+  elapsed += dt;
+  level = 1 + Math.floor(elapsed / 15);
+  score += dt * 5;
+
+  // steering: keyboard overrides pointer target
+  const speed = 520;
+  if (keys["ArrowLeft"] || keys["a"] || keys["A"]) ship.targetX -= speed * dt;
+  if (keys["ArrowRight"] || keys["d"] || keys["D"]) ship.targetX += speed * dt;
+  ship.targetX = clamp(ship.targetX, 26, W - 26);
+  ship.x += (ship.targetX - ship.x) * Math.min(1, dt * 14);
+  if (ship.invuln > 0) ship.invuln -= dt * 60;
+  if (DEMO) autopilot(dt);
+
+  spawnT -= dt;
+  if (spawnT <= 0) { spawnMeteor(); spawnT = Math.max(0.22, 0.85 - level * 0.07); }
+  starT -= dt;
+  if (starT <= 0) { spawnStar(); starT = rand(1.4, 2.6); }
+
+  for (const m of meteors) {
+    m.y += m.vy * dt; m.x += m.vx * dt; m.rot += m.vr * dt;
+    if (m.x < m.r) { m.x = m.r; m.vx = Math.abs(m.vx); }
+    if (m.x > W - m.r) { m.x = W - m.r; m.vx = -Math.abs(m.vx); }
+  }
+  meteors = meteors.filter((m) => m.y < H + 50);
+
+  for (const s of stars) { s.y += s.vy * dt; s.ph += dt * 5; }
+  stars = stars.filter((s) => s.y < H + 30);
+
+  // collisions
+  if (ship.invuln <= 0) {
+    for (let i = meteors.length - 1; i >= 0; i--) {
+      const m = meteors[i];
+      if (circleHit(ship.x, ship.y, ship.r * 0.8, m.x, m.y, m.r * 0.85)) {
+        meteors.splice(i, 1);
+        lives -= 1; shake = 14; flash = 0.5;
+        burst(ship.x, ship.y, "#ff4d6d", 26);
+        ship.invuln = 120;
+        if (lives <= 0) {
+          mode = "over"; overT = 0;
+          best = Math.max(best, Math.floor(score));
+          burst(ship.x, ship.y, "#00e5ff", 40);
+        }
+        break;
+      }
+    }
+  }
+  for (let i = stars.length - 1; i >= 0; i--) {
+    const s = stars[i];
+    if (circleHit(ship.x, ship.y, ship.r + 6, s.x, s.y, s.r)) {
+      stars.splice(i, 1);
+      score += 50;
+      burst(s.x, s.y, "#ffd319", 12);
+    }
+  }
+  updateSparks(dt);
+  if (shake > 0) shake = Math.max(0, shake - dt * 40);
+  if (flash > 0) flash = Math.max(0, flash - dt * 1.5);
+}
+
+function updateSparks(dt) {
+  for (const p of sparks) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 60 * dt; p.life -= dt;
+  }
+  sparks = sparks.filter((p) => p.life > 0);
+}
+
+// ---------- draw ----------
+function drawShip() {
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  if (ship.invuln > 0 && Math.floor(ship.invuln / 6) % 2 === 0) ctx.globalAlpha = 0.35;
+  ctx.shadowColor = "#00e5ff"; ctx.shadowBlur = 22;
+  ctx.fillStyle = "#00e5ff";
+  ctx.beginPath();
+  ctx.moveTo(0, -20); ctx.lineTo(14, 12); ctx.lineTo(0, 6); ctx.lineTo(-14, 12);
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#050510";
+  ctx.beginPath(); ctx.arc(0, -4, 4.5, 0, Math.PI * 2); ctx.fill();
+  // engine flame
+  const f = 10 + Math.sin(performance.now() / 40) * 4;
+  ctx.fillStyle = "#ff9f1c";
+  ctx.beginPath(); ctx.moveTo(-6, 12); ctx.lineTo(0, 12 + f); ctx.lineTo(6, 12); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawMeteor(m) {
+  ctx.save();
+  ctx.translate(m.x, m.y); ctx.rotate(m.rot);
+  ctx.shadowColor = "#ff4d6d"; ctx.shadowBlur = 16;
+  ctx.fillStyle = "#3d0c2e";
+  ctx.strokeStyle = "#ff4d6d"; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < m.points; i++) {
+    const a = (i / m.points) * Math.PI * 2;
+    const rr = m.r * (0.78 + 0.22 * Math.sin(i * 2.7 + 1.3));
+    const px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function drawStarPickup(s) {
+  const tw = 0.7 + 0.3 * Math.sin(s.ph);
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.shadowColor = "#ffd319"; ctx.shadowBlur = 18 * tw;
+  ctx.fillStyle = "#ffd319";
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const rr = i % 2 === 0 ? s.r : s.r * 0.42;
+    const px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-shake, shake) * 0.5, rand(-shake, shake) * 0.5);
+
+  // background
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0a0618"); g.addColorStop(0.6, "#12082b"); g.addColorStop(1, "#1c0b33");
+  ctx.fillStyle = g; ctx.fillRect(-20, -20, W + 40, H + 40);
+  for (const s of bgStars) {
+    ctx.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(s.tw));
+    ctx.fillStyle = "#cdd6ff";
+    ctx.fillRect(s.x, s.y, s.s, s.s);
+  }
+  ctx.globalAlpha = 1;
+
+  for (const s of stars) drawStarPickup(s);
+  for (const m of meteors) drawMeteor(m);
+  for (const p of sparks) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, p.y, p.s, p.s);
+  }
+  ctx.globalAlpha = 1;
+  if (mode !== "over") drawShip();
+
+  // HUD
+  ctx.textBaseline = "top";
+  ctx.font = "700 26px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#ffffff";
+  ctx.shadowColor = "#00e5ff"; ctx.shadowBlur = 12;
+  ctx.fillText("SCORE " + Math.floor(score), 18, 14);
+  ctx.shadowBlur = 0;
+  ctx.font = "700 20px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#ffd319";
+  ctx.fillText("LEVEL " + level, 18, 48);
+  ctx.fillStyle = "#ff4d6d";
+  let hearts = "";
+  for (let i = 0; i < 3; i++) hearts += i < lives ? "♥ " : "♡ ";
+  ctx.font = "26px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText(hearts, W - 120, 14);
+  ctx.font = "600 15px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#8f8fb0";
+  ctx.fillText("NEON DODGE", W - 122, 50);
+
+  if (mode === "title") {
+    ctx.fillStyle = "rgba(5,5,16,0.55)"; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.shadowColor = "#be28ff"; ctx.shadowBlur = 30;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "800 84px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("NEON DODGE", W / 2, 150);
+    ctx.shadowBlur = 0;
+    ctx.font = "600 24px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#00e5ff";
+    ctx.fillText("one prompt · one agent · one game", W / 2, 250);
+    ctx.fillStyle = "#e8e8ff";
+    ctx.font = "400 22px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("Dodge the meteors. Grab the stars. Survive.", W / 2, 310);
+    const blink = 0.55 + 0.45 * Math.sin(performance.now() / 300);
+    ctx.globalAlpha = blink;
+    ctx.fillStyle = "#ffd319";
+    ctx.font = "700 26px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("CLICK OR PRESS ANY KEY TO PLAY", W / 2, 380);
+    ctx.globalAlpha = 1;
+    ctx.textAlign = "left";
+  }
+
+  if (mode === "over") {
+    ctx.fillStyle = "rgba(5,5,16,0.62)"; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.shadowColor = "#ff4d6d"; ctx.shadowBlur = 28;
+    ctx.fillStyle = "#ff4d6d";
+    ctx.font = "800 72px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("GAME OVER", W / 2, 150);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "700 34px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("SCORE  " + Math.floor(score), W / 2, 250);
+    ctx.fillStyle = "#ffd319";
+    ctx.font = "600 24px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("BEST  " + best + "   ·   LEVEL " + level, W / 2, 305);
+    const blink = 0.55 + 0.45 * Math.sin(performance.now() / 300);
+    ctx.globalAlpha = blink;
+    ctx.fillStyle = "#00e5ff";
+    ctx.font = "700 26px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("PRESS R OR CLICK TO PLAY AGAIN", W / 2, 375);
+    ctx.globalAlpha = 1;
+    ctx.textAlign = "left";
+  }
+
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,77,109," + (flash * 0.35) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.restore();
+}
+
+// ---------- main loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
